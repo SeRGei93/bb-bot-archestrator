@@ -325,6 +325,18 @@ export default async function plugin(bb: BbPluginApi) {
         .enum(WORKSPACE_MODES)
         .optional()
         .describe("Where to run in the target project: 'worktree' (isolated git worktree) or 'checkout' (project default)."),
+      hostId: z
+        .string()
+        .min(1)
+        .max(120)
+        .optional()
+        .describe("Optional BB machine/host ID (e.g. 'host_p7ai4m5zce' or 'host_ned9in4i2z') when a project exists on multiple machines."),
+      workspacePath: z
+        .string()
+        .min(1)
+        .max(400)
+        .optional()
+        .describe("Optional checkout directory path on the target host (used with workspace='checkout')."),
       wait: z
         .boolean()
         .optional()
@@ -368,12 +380,22 @@ export default async function plugin(bb: BbPluginApi) {
         workspace === "worktree"
           ? {
               type: "host" as const,
+              ...(input.hostId ? { hostId: input.hostId.trim() } : {}),
               workspace: {
                 type: "managed-worktree" as const,
                 baseBranch: { kind: "default" as const },
               },
             }
-          : { type: "project-default" as const };
+          : input.hostId || input.workspacePath
+            ? {
+                type: "host" as const,
+                ...(input.hostId ? { hostId: input.hostId.trim() } : {}),
+                workspace: {
+                  type: "unmanaged" as const,
+                  path: input.workspacePath?.trim() ?? null,
+                },
+              }
+            : { type: "project-default" as const };
 
       const workerPrompt = [
         `[Делегированная задача от оркестратора «${bot.name}»]`,

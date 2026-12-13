@@ -7,6 +7,7 @@ import {
   classifyBotRow,
   forgetMemoryFact,
   formatWorkerWakeupMessage,
+  parseAifGateResults,
   type BotRecord,
   type DelegationRecord,
 } from "../shared.ts";
@@ -195,5 +196,78 @@ describe("worker wakeup formatting", () => {
     assert.match(msg, /ЗАВЕРШЁН/);
     assert.match(msg, /backend/);
     assert.match(msg, /Added query param/);
+    assert.doesNotMatch(msg, /AIF Gate Summary/);
+  });
+
+  it("parses valid multi-gate aif-gate-result blocks and flags contract errors", () => {
+    const multiOutput = [
+      "Проверил план и дифф.",
+      "```aif-gate-result",
+      JSON.stringify({ schema_version: 1, gate: "verify", status: "pass", blocking: false, blockers: [] }),
+      "```",
+      "```aif-gate-result",
+      JSON.stringify({
+        schema_version: 1,
+        gate: "review",
+        status: "fail",
+        blocking: true,
+        blockers: [{ id: "REV-1", severity: "error", file: "src/api.ts", summary: "Missing null guard" }],
+      }),
+      "```",
+    ].join("\n");
+
+    const parsed = parseAifGateResults(multiOutput);
+    assert.equal(parsed.found, true);
+    assert.equal(parsed.gates.length, 2);
+    assert.equal(parsed.errors.length, 0);
+    assert.equal(parsed.trailingTextWarning, false);
+    assert.equal(parsed.gates[0]?.gate, "verify");
+    assert.equal(parsed.gates[0]?.status, "pass");
+    assert.equal(parsed.gates[1]?.gate, "review");
+    assert.equal(parsed.gates[1]?.blocking, true);
+    assert.equal(parsed.gates[1]?.blockers[0]?.file, "src/api.ts");
+
+    const del: DelegationRecord = {
+      id: "del_gate",
+      botId: "bot_test",
+      botThreadId: "th_bot",
+      workerThreadId: "th_worker",
+      projectId: "proj_be",
+      projectAlias: "backend",
+      title: "Verify + Review",
+      task: "Run gates",
+      presetId: "plan-gates",
+      providerId: "antigravity-plus",
+      model: "gemini-4-neon",
+      workspace: "checkout",
+      status: "idle",
+      awaitingWakeup: false,
+      lastOutput: multiOutput,
+      lastError: null,
+      resolutionNote: null,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const msg = formatWorkerWakeupMessage({
+      delegation: del,
+      outcome: "idle",
+      output: multiOutput,
+      error: null,
+    });
+    assert.match(msg, /\[AIF Gate Summary/);
+    assert.match(msg, /verify: PASS/);
+    assert.match(msg, /review: FAIL \[BLOCKING\]/);
+    assert.match(msg, /REV-1 @ src\/api\.ts/);
+
+    const badOutput = [
+      "```aif-gate-result",
+      JSON.stringify({ schema_version: 1, gate: "security", status: "fail", blocking: true, blockers: [] }),
+      "```",
+      "Лишний текст после финального блока!",
+    ].join("\n");
+    const bad = parseAifGateResults(badOutput);
+    assert.equal(bad.found, true);
+    assert.equal(bad.trailingTextWarning, true);
+    assert.equal(bad.errors.length, 1);
   });
 });

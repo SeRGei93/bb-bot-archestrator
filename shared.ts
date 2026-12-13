@@ -434,6 +434,181 @@ export function buildWatchdogNudge(params: {
   ].join("\n");
 }
 
+// ---------------------------------------------------------------------------
+// AI Factory `aif-gate-result` parser (optional structured summary on wakeup)
+// ---------------------------------------------------------------------------
+
+export interface ParsedAifGateBlocker {
+  id: string;
+  severity: string;
+  summary: string;
+  file?: string;
+}
+
+export interface ParsedAifGate {
+  gate: string;
+  status: "pass" | "warn" | "fail";
+  blocking: boolean;
+  blockers: ParsedAifGateBlocker[];
+  suggestedNextCommand: string | null;
+  error: string | null;
+}
+
+export interface AifGateParseSummary {
+  found: boolean;
+  gates: ParsedAifGate[];
+  errors: string[];
+  trailingTextWarning: boolean;
+}
+
+export function parseAifGateResults(text: string): AifGateParseSummary {
+  const lines = text.slice(0, 512 * 1024).split(/\r?\n/);
+  const blocks: Array<{ body: string[]; endLine: number; closed: boolean }> = [];
+  let activeFence: { char: string; size: number; isGate: boolean } | null = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (activeFence) {
+      const close = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (close && close[1]![0] === activeFence.char && close[1]!.length >= activeFence.size) {
+        if (activeFence.isGate && blocks.length > 0) {
+          const cur = blocks[blocks.length - 1]!;
+          cur.closed = true;
+          cur.endLine = i;
+        }
+        activeFence = null;
+      } else if (activeFence.isGate && blocks.length > 0) {
+        blocks[blocks.length - 1]!.body.push(line);
+      }
+      continue;
+    }
+    const open = line.match(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/);
+    if (open) {
+      const isGate = open[1] === "```" && open[2]!.trim() === "aif-gate-result";
+      activeFence = { char: open[1]![0]!, size: open[1]!.length, isGate };
+      if (isGate) {
+        blocks.push({ body: [], endLine: -1, closed: false });
+      }
+    }
+  }
+
+  if (blocks.length === 0) {
+    return { found: false, gates: [], errors: [], trailingTextWarning: false };
+  }
+
+  const byGate = new Map<string, ParsedAifGate>();
+  const errors: string[] = [];
+
+  for (const block of blocks) {
+    if (!block.closed) {
+      errors.push("Блок aif-gate-result не закрыт.");
+      continue;
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(block.body.join("\n"));
+    } catch {
+      errors.push("Блок aif-gate-result содержит некорректный JSON.");
+      continue;
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      errors.push("Блок aif-gate-result должен быть JSON-объектом.");
+      continue;
+    }
+    const obj = raw as Record<string, unknown>;
+    const gateName = typeof obj.gate === "string" && obj.gate.trim() ? obj.gate.trim().toLowerCase() : null;
+    const status =
+      obj.status === "pass" || obj.status === "warn" || obj.status === "fail" ? obj.status : null;
+    const blocking = typeof obj.blocking === "boolean" ? obj.blocking : null;
+    const schemaOk = obj.schema_version === 1 || obj.schema_version === undefined;
+
+    if (!gateName || !status || blocking === null || !schemaOk) {
+      errors.push(`Невалидная схема aif-gate-result (${gateName ?? "unknown"}): проверь schema_version, gate, status, blocking.`);
+      continue;
+    }
+
+    const rawBlockers = Array.isArray(obj.blockers) ? obj.blockers : [];
+    const blockers: ParsedAifGateBlocker[] = rawBlockers.map((item, idx) => {
+      if (typeof item === "string") {
+        return { id: `blocker-${idx + 1}`, severity: "error", summary: item.trim() };
+      }
+      if (item && typeof item === "object") {
+        const b = item as Record<string, unknown>;
+        return {
+          id: typeof b.id === "string" && b.id.trim() ? b.id.trim() : `blocker-${idx + 1}`,
+          severity: typeof b.severity === "string" && b.severity.trim() ? b.severity.trim() : "error",
+          summary:
+            typeof b.summary === "string" && b.summary.trim()
+              ? b.summary.trim()
+              : typeof b.message === "string"
+                ? b.message.trim()
+                : "(без описания)",
+          ...(typeof b.file === "string" && b.file.trim() ? { file: b.file.trim() } : {}),
+        };
+      }
+      return { id: `blocker-${idx + 1}`, severity: "error", summary: String(item) };
+    });
+
+    let gateError: string | null = null;
+    if (blocking !== (status === "fail")) {
+      gateError = `Противоречие status="${status}" и blocking=${String(blocking)}.`;
+    } else if (status === "fail" && blockers.length === 0) {
+      gateError = `status="fail" без списка blockers.`;
+    } else if (status !== "fail" && blockers.length > 0) {
+      gateError = `status="${status}" с непустым списком blockers (${blockers.length}).`;
+    }
+    if (gateError) errors.push(`${gateName}: ${gateError}`);
+
+    const suggestedNext =
+      obj.suggested_next && typeof obj.suggested_next === "object"
+        ? (obj.suggested_next as Record<string, unknown>).command
+        : null;
+
+    byGate.set(gateName, {
+      gate: gateName,
+      status,
+      blocking,
+      blockers,
+      suggestedNextCommand: typeof suggestedNext === "string" ? suggestedNext : null,
+      error: gateError,
+    });
+  }
+
+  const lastBlock = blocks[blocks.length - 1]!;
+  const trailingTextWarning =
+    lastBlock.closed && lines.slice(lastBlock.endLine + 1).join("\n").trim().length > 0;
+
+  return {
+    found: true,
+    gates: [...byGate.values()],
+    errors,
+    trailingTextWarning,
+  };
+}
+
+export function formatAifGateSummary(parsed: AifGateParseSummary): string | null {
+  if (!parsed.found) return null;
+  const lines: string[] = ["[AIF Gate Summary · автопроверка плагина]"];
+  for (const g of parsed.gates) {
+    const badge = g.error ? `${g.status.toUpperCase()} (INVALID)` : g.status.toUpperCase();
+    const blockersInfo =
+      g.blockers.length > 0
+        ? ` · блокеров: ${g.blockers.length} (${g.blockers
+            .slice(0, 4)
+            .map((b) => `${b.id}${b.file ? ` @ ${b.file}` : ""}: ${b.summary.slice(0, 100)}`)
+            .join("; ")})`
+        : "";
+    lines.push(`- ${g.gate}: ${badge}${g.blocking ? " [BLOCKING]" : ""}${blockersInfo}`);
+  }
+  for (const err of parsed.errors) {
+    lines.push(`⚠ Ошибка контракта gate: ${err}`);
+  }
+  if (parsed.trailingTextWarning) {
+    lines.push("⚠ После последнего блока aif-gate-result есть лишний текст — финальный блок нарушен, проверь и при необходимости попроси переформатировать.");
+  }
+  return lines.join("\n");
+}
+
 export function formatWorkerWakeupMessage(params: {
   delegation: DelegationRecord;
   outcome: "idle" | "failed";
@@ -441,6 +616,9 @@ export function formatWorkerWakeupMessage(params: {
   error: string | null;
 }): string {
   const { delegation, outcome, output, error } = params;
+  const gateSummary =
+    outcome === "idle" && output ? formatAifGateSummary(parseAifGateResults(output)) : null;
+
   const clippedOutput =
     output && output.trim()
       ? output.trim().length > 6_000
@@ -476,5 +654,5 @@ export function formatWorkerWakeupMessage(params: {
       ? "Оцени причину сбоя: перезапусти задачу (возможно, с другим пресетом/моделью), уточни воркеру через `bot_worker_send`, или сообщи владельцу."
       : "Проверь результат: при необходимости отправь правку этому воркеру (`bot_worker_send`), запусти следующий этап в другом проекте (`bot_delegate`) или закрой делегирование (`bot_delegation_close`) и кратко отчитайся владельцу.";
 
-  return `${header}\n${meta}\n\n${body}\n\n${footer}`;
+  return [header, meta, gateSummary, body, footer].filter(Boolean).join("\n\n");
 }
