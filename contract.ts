@@ -102,8 +102,17 @@ export const rpcContract = defineRpcContract({
       initialPrompt: z.string().max(8_000).optional(),
     }),
     output: z.object({
-      threadId: z.string(),
+      threadId: z.string().nullable(),
       created: z.boolean(),
+    }),
+  },
+  bot_create_chat: {
+    input: z.object({
+      botId: z.string().min(1),
+      request: z.record(z.string(), z.unknown()),
+    }),
+    output: z.object({
+      threadId: z.string(),
     }),
   },
   bot_set_enforcement: {

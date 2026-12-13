@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Icon } from "@/components/ui/icon";
 import { BotEditorDialog } from "@/components/bot-editor-dialog";
+import { BotNewChatDialog } from "@/components/bot-new-chat-dialog";
 import { useOverview } from "@/components/use-overview";
 import { cn } from "@/lib/utils";
 
@@ -44,6 +45,7 @@ export function BotDashboardPage() {
     open: false,
     bot: null,
   });
+  const [composeBot, setComposeBot] = useState<BotRecord | null>(null);
 
   const bots = data?.bots ?? [];
   const delegations = data?.delegations ?? [];
@@ -61,11 +63,19 @@ export function BotDashboardPage() {
     return delegations.filter((d) => d.botId === selectedBotId);
   }, [delegations, selectedBotId]);
 
-  const openBotChat = async (botId: string, forceNew = false) => {
+  const openBotChat = async (bot: BotRecord, forceNew = false) => {
+    if (forceNew) {
+      setComposeBot(bot);
+      return;
+    }
     try {
-      const { threadId } = await rpc.call("bot_open_chat", { botId, forceNew });
-      refresh();
-      navigate.toThread(threadId);
+      const { threadId } = await rpc.call("bot_open_chat", { botId: bot.id, forceNew: false });
+      if (threadId) {
+        refresh();
+        navigate.toThread(threadId);
+      } else {
+        setComposeBot(bot);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     }
@@ -210,14 +220,14 @@ export function BotDashboardPage() {
                         variant="outline"
                         size="sm"
                         className="h-7 text-xs"
-                        onClick={() => void openBotChat(bot.id, true)}
+                        onClick={() => void openBotChat(bot, true)}
                       >
                         Новый чат
                       </Button>
                       <Button
                         size="sm"
                         className="h-7 text-xs"
-                        onClick={() => void openBotChat(bot.id, false)}
+                        onClick={() => void openBotChat(bot, false)}
                       >
                         Открыть чат
                       </Button>
@@ -337,6 +347,23 @@ export function BotDashboardPage() {
           )}
         </section>
       </div>
+
+      {composeBot ? (
+        <BotNewChatDialog
+          bot={composeBot}
+          personalProjectId={data?.personalProjectId ?? null}
+          onClose={() => setComposeBot(null)}
+          onSubmit={async (request) => {
+            const { threadId } = await rpc.call("bot_create_chat", {
+              botId: composeBot.id,
+              request: request as unknown as Record<string, unknown>,
+            });
+            setComposeBot(null);
+            refresh();
+            navigate.toThread(threadId);
+          }}
+        />
+      ) : null}
 
       {editorState.open ? (
         <BotEditorDialog

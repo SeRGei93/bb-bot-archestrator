@@ -6,6 +6,7 @@ import {
   buildWatchdogNudge,
   classifyBotRow,
   forgetMemoryFact,
+  formatWorkerInteractionRelayMessage,
   formatWorkerWakeupMessage,
   parseAifGateResults,
   type BotRecord,
@@ -269,5 +270,44 @@ describe("worker wakeup formatting", () => {
     assert.equal(bad.found, true);
     assert.equal(bad.trailingTextWarning, true);
     assert.equal(bad.errors.length, 1);
+  });
+
+  it("formats intercepted worker questions for relay to bot", () => {
+    const del: DelegationRecord = {
+      id: "del_q",
+      botId: "bot_test",
+      botThreadId: "th_bot",
+      workerThreadId: "th_worker",
+      projectId: "proj_fe",
+      projectAlias: "frontend",
+      title: "Update PDP",
+      task: "Fix spacing",
+      presetId: "work",
+      providerId: "antigravity-plus",
+      model: "gemini-4-hydrogen",
+      workspace: "checkout",
+      status: "idle",
+      awaitingWakeup: false,
+      lastOutput: null,
+      lastError: null,
+      resolutionNote: null,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const relay = formatWorkerInteractionRelayMessage({
+      delegation: del,
+      kind: "user_question",
+      questions: [
+        {
+          id: "q1",
+          prompt: "Какой отступ ставить?",
+          options: [{ label: "16px" }, { label: "20px" }],
+        },
+      ],
+    });
+    assert.match(relay, /Перехваченный запрос воркера/);
+    assert.match(relay, /Какой отступ ставить/);
+    assert.match(relay, /16px \| 20px/);
+    assert.match(relay, /bot_worker_send/);
   });
 });

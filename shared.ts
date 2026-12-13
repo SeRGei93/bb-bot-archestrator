@@ -213,7 +213,7 @@ export const BOT_TOOL_GUIDANCE = [
   "By default `bot_delegate` is asynchronous (`wait: false`): after launching one or more workers, summarize in 1-2 concise lines what was launched and end your turn. When a worker finishes or fails, the plugin automatically wakes this chat with the worker's output. Pass `wait: true` only when you explicitly want to block in the same turn.",
   "Choose the right agent/model for each task according to your SOUL.md rules and configured Agent Presets (`preset`, or explicit `providerId`, `model`, `reasoningLevel`, `permissionMode`, `workspace`). Call `bot_state_read({ target: \"models\" })` to inspect available providers/models if unsure.",
   "Keep durable facts, architecture contracts between linked projects, and owner preferences in MEMORY.md via `bot_memory_update` (`append`, `forget`, `overwrite`). Put long topic details in named notes (`note_write` / `note_read`). Do NOT write SOUL.md or MEMORY.md files on disk, and never store secrets in memory.",
-  "When a delegated task is verified and done (or dropped), record the outcome via `bot_delegation_close`.",
+  "When a delegated task is verified and done (or dropped / superseded by the next stage), close it via `bot_delegation_close` — this automatically archives the finished worker thread in BB so project sidebars stay clean.",
 ].join("\n\n");
 
 function truncateWithNote(text: string, max: number, label: string): string {
@@ -655,4 +655,47 @@ export function formatWorkerWakeupMessage(params: {
       : "Проверь результат: при необходимости отправь правку этому воркеру (`bot_worker_send`), запусти следующий этап в другом проекте (`bot_delegate`) или закрой делегирование (`bot_delegation_close`) и кратко отчитайся владельцу.";
 
   return [header, meta, gateSummary, body, footer].filter(Boolean).join("\n\n");
+}
+
+export interface InterceptedQuestionItem {
+  id: string;
+  prompt: string;
+  options?: Array<{ label: string; description?: string | null }>;
+}
+
+export function formatWorkerInteractionRelayMessage(params: {
+  delegation: DelegationRecord;
+  kind: "user_question" | "approval" | "other";
+  questions?: readonly InterceptedQuestionItem[];
+  detail?: string | null;
+}): string {
+  const { delegation, kind, questions, detail } = params;
+  const header = `[Перехваченный запрос воркера] Проект \`${delegation.projectAlias}\` · "${delegation.title}"`;
+  const meta = `delegationId: ${delegation.id} | workerThreadId: ${delegation.workerThreadId} | projectId: ${delegation.projectId}`;
+
+  if (kind === "user_question" && questions && questions.length > 0) {
+    const qLines = questions.map((q, idx) => {
+      const opts =
+        q.options && q.options.length > 0
+          ? `\n   Варианты: ${q.options
+              .map((o) => (o.description ? `${o.label} (${o.description})` : o.label))
+              .join(" | ")}`
+          : "";
+      return `${idx + 1}. ${q.prompt}${opts}`;
+    });
+    return [
+      header,
+      meta,
+      "Воркер попытался задать интерактивный вопрос напрямую пользователю. Интеракция на воркере автоматически отменена, чтобы не спамить пользователя.",
+      `Вопросы воркера:\n${qLines.join("\n")}`,
+      "Если ответ известен из твоих правил/памяти — ответь воркеру сам через `bot_worker_send`. Если требуется решение владельца — кратко спроси владельца здесь от своего имени, а после ответа передай решение воркеру через `bot_worker_send`.",
+    ].join("\n\n");
+  }
+
+  return [
+    header,
+    meta,
+    `Воркер запросил интерактивное подтверждение (${kind})${detail ? `: ${detail}` : ""}. Интеракция на воркере автоматически отменена, чтобы не слать уведомления напрямую пользователю.`,
+    "Оцени ситуацию: отправь воркеру уточнение через `bot_worker_send`, перезапусти задачу с нужным `permissionMode` или запроси решение у владельца здесь.",
+  ].join("\n\n");
 }

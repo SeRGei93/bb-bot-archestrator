@@ -15,6 +15,7 @@ import {
   buildBotInstructions,
   buildWatchdogNudge,
   classifyBotRow,
+  formatWorkerInteractionRelayMessage,
   formatWorkerWakeupMessage,
   MAX_NUDGES_PER_TURN,
   PERMISSION_MODES,
@@ -242,7 +243,11 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function spawnBotChat(bot: BotRecord, initialPrompt?: string): Promise<string> {
+  async function spawnBotChat(bot: BotRecord, initialPrompt: string): Promise<string> {
+    const prompt = initialPrompt.trim();
+    if (!prompt) {
+      throw new Error("Initial prompt is required to spawn a bot chat.");
+    }
     const personalProjectId = await findPersonalProjectId();
     const exec: ExecutionFields = {
       ...(bot.providerId ? { providerId: bot.providerId } : {}),
@@ -251,9 +256,6 @@ export default async function plugin(bb: BbPluginApi) {
       ...(bot.permissionMode ? { permissionMode: bot.permissionMode } : {}),
     };
     const sources = buildExecutionInputSources(exec);
-    const prompt =
-      initialPrompt?.trim() ||
-      "Привет! Подтверди в 1–2 предложениях свою роль, список привязанных проектов и готовность распределять задачи по воркерам.";
 
     const spawned = await bb.sdk.threads.spawn({
       projectId: personalProjectId,
@@ -403,17 +405,21 @@ export default async function plugin(bb: BbPluginApi) {
         input.task.trim(),
         "",
         "---",
-        "Выполни задачу самостоятельно в этом проекте. В финальном ответе кратко и структурированно укажи: что сделано, какие файлы/контракты изменены, результаты проверок и есть ли открытые вопросы или блокеры.",
+        "Выполни задачу самостоятельно в этом проекте. ВАЖНО: ты автономный воркер — НИКОГДА не вызывай интерактивные инструменты вопросов пользователю (AskUserQuestion / ask_question / интерактивные формы) и не жди прямого ответа пользователя. Если не хватает бизнес-решения или подтверждения — остановись и верни вопросы текстом в блоке OPEN_QUESTIONS, чтобы бот-оркестратор сам решил их или спросил владельца. В финальном ответе кратко и структурированно укажи: что сделано, какие файлы/контракты изменены, результаты проверок и есть ли открытые вопросы или блокеры.",
       ].join("\n");
 
-      // IMPORTANT: We deliberately do NOT pass `parentThreadId` so the spawned
-      // thread lives directly inside `projectLink.projectId` in the sidebar,
-      // NOT nested under the bot!
+      // Attach parentThreadId + parentNotifications: "off" so BB treats the
+      // worker as a silent child thread (no direct user app/push notifications).
+      // Our BotOrchestratorSidebar still renders every worker directly inside
+      // its target project (projectLink.projectId), NOT nested under the bot.
       const spawned = await bb.sdk.threads.spawn({
         projectId: projectLink.projectId,
         environment,
         title: input.title.trim(),
         prompt: workerPrompt,
+        parentThreadId: ctx.threadId,
+        parentNotifications: "off",
+        senderThreadId: ctx.threadId,
         ...exec,
         ...(sources ? { executionInputSources: sources } : {}),
         pluginMetadata: {
@@ -534,6 +540,7 @@ export default async function plugin(bb: BbPluginApi) {
       await bb.sdk.threads.send({
         threadId: delegation.workerThreadId,
         mode: "queue-if-active",
+        senderThreadId: ctx.threadId,
         input: [{ type: "text", text: input.message.trim(), mentions: [] }],
       });
 
@@ -769,14 +776,29 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  async function archiveWorkerThreadSafe(workerThreadId: string): Promise<boolean> {
+    await bb.sdk.threads.markRead({ threadId: workerThreadId }).catch(() => {});
+    try {
+      await bb.sdk.threads.archive({ threadId: workerThreadId });
+      return true;
+    } catch (err) {
+      bb.log.warn(`Failed to archive worker thread ${workerThreadId}: ${String(err)}`);
+      return false;
+    }
+  }
+
   bb.agents.registerTool({
     name: "bot_delegation_close",
     description:
-      "Mark a delegated worker task as completed or rejected with an optional summary note.",
+      "Mark a delegated worker task as completed or rejected with an optional summary note, and archive the worker thread in BB (default true) so finished workers do not clutter the project sidebar.",
     parameters: z.object({
       delegationId: z.string().min(1),
       status: z.enum(["completed", "rejected"]),
       note: z.string().max(1_000).optional(),
+      archive: z
+        .boolean()
+        .optional()
+        .describe("Default true: archive the worker thread in BB. Set false only if the user needs the worker thread to stay visible in the sidebar."),
     }),
     execute: async (input, ctx) => {
       const bot = resolveBotForThread(ctx.threadId);
@@ -790,8 +812,10 @@ export default async function plugin(bb: BbPluginApi) {
         awaitingWakeup: false,
         resolutionNote: input.note?.trim() || null,
       });
+      const archived =
+        input.archive === false ? false : await archiveWorkerThreadSafe(existing.workerThreadId);
       publish();
-      return JSON.stringify({ ok: true, delegation: updated });
+      return JSON.stringify({ ok: true, archived, delegation: updated });
     },
   });
 
@@ -809,6 +833,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (wakeupInFlight.has(delegation.id)) return;
 
     const bot = store.getBot(delegation.botId);
+    await bb.sdk.threads.markRead({ threadId: workerThreadId }).catch(() => {});
     const output = await readWorkerOutputSafe(workerThreadId, eventOutput ?? delegation.lastOutput);
     const shouldWake = delegation.awaitingWakeup && (bot?.autoWakeup ?? false);
 
@@ -853,6 +878,87 @@ export default async function plugin(bb: BbPluginApi) {
     const thread = payload.thread;
     const err = (payload as { error?: string | null }).error ?? null;
     await handleWorkerSettled(thread.id, "failed", null, err);
+  });
+
+  bb.events.on("interaction.pending", async ({ thread, interaction }) => {
+    const delegation = store.getDelegationByWorkerThread(thread.id);
+    if (!delegation) return;
+
+    // Never let a delegated worker show direct interactive prompts/notifications
+    // to the user — cancel the interaction on the worker and relay it to the bot.
+    try {
+      await bb.sdk.threads.interactions.cancel({
+        threadId: thread.id,
+        interactionId: interaction.id,
+      });
+    } catch (err) {
+      bb.log.warn(
+        `Failed to cancel worker interaction ${interaction.id} on ${thread.id}: ${String(err)}`,
+      );
+      if (interaction.payload.kind === "approval") {
+        try {
+          await bb.sdk.threads.interactions.resolve({
+            threadId: thread.id,
+            interactionId: interaction.id,
+            resolution: { decision: "deny" },
+          });
+        } catch {
+          // Ignore fallback failure.
+        }
+      }
+    }
+
+    await bb.sdk.threads.markRead({ threadId: thread.id }).catch(() => {});
+
+    // Suppress duplicate idle wakeup caused by cancelling this interaction.
+    store.updateDelegation(delegation.id, {
+      status: "idle",
+      awaitingWakeup: false,
+    });
+    publish();
+
+    const payload = interaction.payload;
+    let relayText: string;
+    if (payload.kind === "user_question") {
+      relayText = formatWorkerInteractionRelayMessage({
+        delegation,
+        kind: "user_question",
+        questions: payload.questions.map((q) => ({
+          id: q.id,
+          prompt: q.prompt,
+          options: q.options?.map((o) => ({ label: o.label, description: o.description })),
+        })),
+      });
+    } else if (payload.kind === "approval") {
+      const subject = payload.subject;
+      const detail =
+        subject.kind === "command"
+          ? subject.command
+          : payload.reason ?? subject.kind;
+      relayText = formatWorkerInteractionRelayMessage({
+        delegation,
+        kind: "approval",
+        detail,
+      });
+    } else {
+      relayText = formatWorkerInteractionRelayMessage({
+        delegation,
+        kind: "other",
+        detail: "title" in payload && typeof payload.title === "string" ? payload.title : payload.kind,
+      });
+    }
+
+    try {
+      await bb.sdk.threads.send({
+        threadId: delegation.botThreadId,
+        mode: "queue-if-active",
+        input: [{ type: "text", text: relayText, mentions: [] }],
+      });
+    } catch (err) {
+      bb.log.warn(
+        `Failed to relay worker interaction ${interaction.id} to bot thread ${delegation.botThreadId}: ${String(err)}`,
+      );
+    }
   });
 
   bb.events.on("thread.deleted", ({ thread }) => {
@@ -1017,8 +1123,25 @@ export default async function plugin(bb: BbPluginApi) {
           }
         }
       }
-      const threadId = await spawnBotChat(bot, initialPrompt);
-      return { threadId, created: true };
+      if (initialPrompt?.trim()) {
+        const threadId = await spawnBotChat(bot, initialPrompt);
+        return { threadId, created: true };
+      }
+      return { threadId: null, created: false };
+    },
+    bot_create_chat: async ({ botId, request }) => {
+      const bot = store.requireBot(botId);
+      const spawnArgs = {
+        ...(request as unknown as Parameters<typeof bb.sdk.threads.spawn>[0]),
+        pluginMetadata: {
+          role: "bot",
+          botId: bot.id,
+        },
+      };
+      const spawned = await bb.sdk.threads.spawn(spawnArgs);
+      store.registerBotThread(bot.id, spawned.id, true);
+      publish();
+      return { threadId: spawned.id };
     },
     bot_set_enforcement: async ({ botId, enforcement }) => {
       const bot = store.setBotEnforcement(botId, enforcement);
@@ -1089,6 +1212,7 @@ export default async function plugin(bb: BbPluginApi) {
         awaitingWakeup: false,
         resolutionNote: note?.trim() || null,
       });
+      await archiveWorkerThreadSafe(delegation.workerThreadId);
       publish();
       return { delegation };
     },

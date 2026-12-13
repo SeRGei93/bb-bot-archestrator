@@ -14,6 +14,7 @@ import { ENFORCEMENT_LEVELS, type EnforcementLevel } from "@/shared";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { BotEditorDialog } from "@/components/bot-editor-dialog";
+import { BotNewChatDialog } from "@/components/bot-new-chat-dialog";
 import { useOverview } from "@/components/use-overview";
 
 // ---------------------------------------------------------------------------
@@ -25,6 +26,7 @@ export function BotThreadHeaderRow({ threadId }: ExperimentalThreadHeaderRowProp
   const { data: overview, refresh: refreshOverview } = useOverview();
   const [binding, setBinding] = useState<ThreadBindingView | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [composeOpen, setComposeOpen] = useState(false);
 
   const loadBinding = useCallback(() => {
     rpc
@@ -93,17 +95,8 @@ export function BotThreadHeaderRow({ threadId }: ExperimentalThreadHeaderRowProp
       }
     };
 
-    const startNewChat = async () => {
-      try {
-        const { threadId: nextId } = await rpc.call("bot_open_chat", {
-          botId: bot.id,
-          forceNew: true,
-        });
-        refreshOverview();
-        navigate.toThread(nextId);
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err));
-      }
+    const startNewChat = () => {
+      setComposeOpen(true);
     };
 
     return (
@@ -153,7 +146,7 @@ export function BotThreadHeaderRow({ threadId }: ExperimentalThreadHeaderRowProp
               variant="ghost"
               size="sm"
               className="h-6 px-2 text-xs"
-              onClick={() => void startNewChat()}
+              onClick={startNewChat}
             >
               Новый чат
             </Button>
@@ -167,6 +160,23 @@ export function BotThreadHeaderRow({ threadId }: ExperimentalThreadHeaderRowProp
             </Button>
           </div>
         </div>
+
+        {composeOpen ? (
+          <BotNewChatDialog
+            bot={bot}
+            personalProjectId={overview?.personalProjectId ?? null}
+            onClose={() => setComposeOpen(false)}
+            onSubmit={async (request) => {
+              const { threadId: nextId } = await rpc.call("bot_create_chat", {
+                botId: bot.id,
+                request: request as unknown as Record<string, unknown>,
+              });
+              setComposeOpen(false);
+              refreshOverview();
+              navigate.toThread(nextId);
+            }}
+          />
+        ) : null}
 
         {editorOpen && overview ? (
           <BotEditorDialog

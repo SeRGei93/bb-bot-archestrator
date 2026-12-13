@@ -12,6 +12,7 @@ import type { BotRecord, DelegationRecord } from "@/shared";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { BotEditorDialog } from "@/components/bot-editor-dialog";
+import { BotNewChatDialog } from "@/components/bot-new-chat-dialog";
 import { useOverview } from "@/components/use-overview";
 import { cn } from "@/lib/utils";
 
@@ -57,6 +58,7 @@ export function BotOrchestratorSidebar({
     open: false,
     bot: null,
   });
+  const [composeBot, setComposeBot] = useState<BotRecord | null>(null);
   const [openingBotId, setOpeningBotId] = useState<string | null>(null);
 
   const bots = data?.bots ?? [];
@@ -129,13 +131,21 @@ export function BotOrchestratorSidebar({
     return map;
   }, [sidebar.threads, botThreadIdSet]);
 
-  const openBotChat = async (botId: string, forceNew = false) => {
-    setOpeningBotId(botId);
+  const openBotChat = async (bot: BotRecord, forceNew = false) => {
+    if (forceNew) {
+      setComposeBot(bot);
+      return;
+    }
+    setOpeningBotId(bot.id);
     try {
-      const { threadId } = await rpc.call("bot_open_chat", { botId, forceNew });
-      refresh();
-      navigate.toThread(threadId);
-      onNavigate();
+      const { threadId } = await rpc.call("bot_open_chat", { botId: bot.id, forceNew: false });
+      if (threadId) {
+        refresh();
+        navigate.toThread(threadId);
+        onNavigate();
+      } else {
+        setComposeBot(bot);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -282,7 +292,7 @@ export function BotOrchestratorSidebar({
                     <button
                       type="button"
                       disabled={openingBotId === bot.id}
-                      onClick={() => void openBotChat(bot.id, false)}
+                      onClick={() => void openBotChat(bot, false)}
                       className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                     >
                       <span
@@ -322,7 +332,7 @@ export function BotOrchestratorSidebar({
                         type="button"
                         className="flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
                         title="Новый чат бота"
-                        onClick={() => void openBotChat(bot.id, true)}
+                        onClick={() => void openBotChat(bot, true)}
                       >
                         <Icon name="Plus" className="size-3" />
                       </button>
@@ -452,6 +462,24 @@ export function BotOrchestratorSidebar({
           </div>
         ) : null}
       </section>
+
+      {composeBot ? (
+        <BotNewChatDialog
+          bot={composeBot}
+          personalProjectId={data?.personalProjectId ?? personalProject?.id ?? null}
+          onClose={() => setComposeBot(null)}
+          onSubmit={async (request) => {
+            const { threadId } = await rpc.call("bot_create_chat", {
+              botId: composeBot.id,
+              request: request as unknown as Record<string, unknown>,
+            });
+            setComposeBot(null);
+            refresh();
+            navigate.toThread(threadId);
+            onNavigate();
+          }}
+        />
+      ) : null}
 
       {editorState.open ? (
         <BotEditorDialog
