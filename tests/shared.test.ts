@@ -1,0 +1,199 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  appendMemoryFact,
+  buildBotInstructions,
+  buildWatchdogNudge,
+  classifyBotRow,
+  forgetMemoryFact,
+  formatWorkerWakeupMessage,
+  type BotRecord,
+  type DelegationRecord,
+} from "../shared.ts";
+import { sha256Text } from "../store.ts";
+
+function makeBot(overrides: Partial<BotRecord> = {}): BotRecord {
+  const memory = overrides.memory ?? "";
+  return {
+    id: "bot_test",
+    name: "TechLead",
+    emoji: "🧭",
+    color: "#6366f1",
+    role: "Координатор бэка и фронта",
+    soul: "Для backend бери codex, для frontend — claude sonnet.",
+    memory,
+    memorySha256: sha256Text(memory),
+    providerId: null,
+    model: null,
+    reasoningLevel: null,
+    permissionMode: null,
+    enforcement: "guard",
+    autoWakeup: true,
+    projects: [
+      {
+        projectId: "proj_be",
+        alias: "backend",
+        role: "Go API",
+        workspace: "worktree",
+        providerId: "codex",
+        model: "gpt-5",
+        reasoningLevel: "high",
+        permissionMode: null,
+      },
+      {
+        projectId: "proj_fe",
+        alias: "frontend",
+        role: "React UI",
+        workspace: "worktree",
+        providerId: "claude-code",
+        model: "claude-sonnet-4-6",
+        reasoningLevel: null,
+        permissionMode: null,
+      },
+    ],
+    presets: [
+      {
+        id: "review",
+        label: "Code Review",
+        whenToUse: "Для ревью PR",
+        providerId: "codex",
+        model: "gpt-5",
+        reasoningLevel: "high",
+        permissionMode: null,
+        workspace: "checkout",
+      },
+    ],
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
+describe("memory helpers", () => {
+  it("appends dated facts and deduplicates case-insensitively", () => {
+    const now = Date.UTC(2026, 11, 13);
+    const first = appendMemoryFact("", "API использует snake_case", now);
+    assert.equal(first, "- 2026-12-13 | API использует snake_case\n");
+    const dup = appendMemoryFact(first, "api использует snake_case", now);
+    assert.equal(dup, first);
+  });
+
+  it("forgets matching facts cleanly", () => {
+    const mem = "- 2026-12-13 | API использует snake_case\n- 2026-12-13 | UI на Tailwind\n";
+    const { next, removed } = forgetMemoryFact(mem, "snake_case");
+    assert.equal(removed, 1);
+    assert.equal(next, "- 2026-12-13 | UI на Tailwind\n");
+  });
+});
+
+describe("buildBotInstructions", () => {
+  it("includes linked projects, presets, SOUL.md, and MEMORY.md", () => {
+    const bot = makeBot({ memory: "- 2026-12-13 | Контракт v2" });
+    const text = buildBotInstructions({
+      bot,
+      projectNames: new Map([
+        ["proj_be", "Order API"],
+        ["proj_fe", "Order Web"],
+      ]),
+      activeDelegations: [],
+      noteSlugs: ["api-contract"],
+    });
+    assert.match(text, /# Orchestrator Bot: 🧭 TechLead/);
+    assert.match(text, /alias: `backend` \| BB project: "Order API"/);
+    assert.match(text, /alias: `frontend` \| BB project: "Order Web"/);
+    assert.match(text, /preset `review` \(Code Review\)/);
+    assert.match(text, /Контракт v2/);
+    assert.match(text, /api-contract/);
+  });
+});
+
+describe("watchdog classifier", () => {
+  it("allows bot_* orchestrator tools", () => {
+    assert.equal(
+      classifyBotRow({ id: "r1", kind: "work", workKind: "tool", toolName: "bot_delegate" }),
+      null,
+    );
+    assert.equal(
+      classifyBotRow({
+        id: "r2",
+        kind: "work",
+        workKind: "tool",
+        toolName: "mcp__bot-orchestrator__bot_memory_update",
+      }),
+      null,
+    );
+  });
+
+  it("flags direct file edits, shell commands, and native subagents", () => {
+    const edit = classifyBotRow({
+      id: "r3",
+      kind: "work",
+      workKind: "file-change",
+      change: { path: "src/index.ts" },
+    });
+    assert.ok(edit);
+    assert.match(edit.detail, /src\/index\.ts/);
+
+    const cmd = classifyBotRow({
+      id: "r4",
+      kind: "work",
+      workKind: "command",
+      command: "npm test",
+    });
+    assert.ok(cmd);
+    assert.match(cmd.detail, /npm test/);
+
+    const sub = classifyBotRow({
+      id: "r5",
+      kind: "work",
+      workKind: "delegation",
+      subagentType: "Explore",
+    });
+    assert.ok(sub);
+    assert.match(sub.detail, /Explore/);
+
+    const nudge = buildWatchdogNudge({
+      botName: "TechLead",
+      violation: edit,
+      stopped: true,
+      linkedAliases: ["backend", "frontend"],
+    });
+    assert.match(nudge, /`backend`, `frontend`/);
+    assert.match(nudge, /`block`/);
+  });
+});
+
+describe("worker wakeup formatting", () => {
+  it("formats completed and failed worker reports", () => {
+    const del: DelegationRecord = {
+      id: "del_1234",
+      botId: "bot_test",
+      botThreadId: "th_bot",
+      workerThreadId: "th_worker",
+      projectId: "proj_be",
+      projectAlias: "backend",
+      title: "Add /orders filter",
+      task: "Add date filter",
+      presetId: null,
+      providerId: "codex",
+      model: "gpt-5",
+      workspace: "worktree",
+      status: "idle",
+      awaitingWakeup: false,
+      lastOutput: "Added query param from/to.",
+      lastError: null,
+      resolutionNote: null,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const msg = formatWorkerWakeupMessage({
+      delegation: del,
+      outcome: "idle",
+      output: del.lastOutput,
+      error: null,
+    });
+    assert.match(msg, /ЗАВЕРШЁН/);
+    assert.match(msg, /backend/);
+    assert.match(msg, /Added query param/);
+  });
+});
